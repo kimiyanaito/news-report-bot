@@ -1,7 +1,6 @@
-anthropic>=0.50.0,<1.0.0
+anthropic>=0.88.0,<1.0.0
 pyyaml>=6.0.2
 jinja2>=3.1.4
 python-dateutil>=2.9.0
 pytz>=2024.2
 python-dotenv>=1.0.0
-# sendgrid は不要になったため削除（Resend は標準ライブラリで呼び出す）

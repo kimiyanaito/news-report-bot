@@ -18,7 +18,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # プロジェクトルートの .env を自動読み込み（なければ無視）
 # Railway 本番では環境変数が直接注入されるため影響なし
-load_dotenv(PROJECT_ROOT / ".env", override=True)
+# override=False: 実際の環境変数 (Railway 等) を .env で上書きしない
+load_dotenv(PROJECT_ROOT / ".env", override=False)
 CONFIG_DIR = PROJECT_ROOT / "config"
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
 OUT_DIR = PROJECT_ROOT / "out"
@@ -49,19 +50,7 @@ def anthropic_api_key() -> str:
 
 
 def claude_model() -> str:
-    return _env("CLAUDE_MODEL", default="claude-sonnet-4-5")  # type: ignore[return-value]
-
-
-def gmail_address() -> str:
-    return _env("GMAIL_ADDRESS", required=True)  # type: ignore[return-value]
-
-
-def gmail_app_password() -> str:
-    return _env("GMAIL_APP_PASSWORD", required=True)  # type: ignore[return-value]
-
-
-def recipient_email() -> str:
-    return _env("RECIPIENT_EMAIL", required=True)  # type: ignore[return-value]
+    return _env("CLAUDE_MODEL", default="claude-sonnet-5-5")  # type: ignore[return-value]
 
 
 def timezone_name() -> str:
@@ -74,6 +63,17 @@ def dry_run() -> bool:
 
 def write_preview() -> bool:
     return _env_bool("WRITE_PREVIEW", default=False)
+
+
+def missing_required_env() -> List[str]:
+    """未設定 (空白のみを含む) の必須環境変数名を返す。
+
+    DRY_RUN=true のときは GitHub 公開・Slack 通知を行わないので GITHUB_* / SLACK_* は不要。
+    """
+    names = ["ANTHROPIC_API_KEY"]
+    if not dry_run():
+        names += ["GITHUB_TOKEN", "GITHUB_REPO", "SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID"]
+    return [n for n in names if not os.environ.get(n, "").strip()]
 
 
 # --- prompts.yaml 読み込み --------------------------------------------------

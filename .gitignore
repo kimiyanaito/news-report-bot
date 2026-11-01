@@ -18,8 +18,19 @@ dist/
 
 # Secrets
 .env
-*.pem
+.env.*
+!.env.example
+.env.save
+credentials.json
+token.json
+token_*.json
+*credentials*.json
+service-account*.json
+service_account*.json
+*-key.json
 *.key
+*.pem
+*.p12
 
 # Local outputs
 out/

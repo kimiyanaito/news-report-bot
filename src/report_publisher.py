@@ -22,6 +22,21 @@ log = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
 
+# コード本体のリポジトリ名。公開先をここにすると、トークンがコードに書き込めてしまうため警告する。
+CODE_REPO_NAME = "news-report-bot"
+
+
+def warn_if_code_repo(repo: str) -> bool:
+    """GITHUB_REPO がコード本体のリポジトリなら警告ログを出して True を返す。"""
+    if repo.strip().split("/")[-1].lower() == CODE_REPO_NAME:
+        log.warning(
+            "GITHUB_REPO=%s はコード本体のリポジトリです。レポート公開専用の別リポジトリ "
+            "(例: news-report-pages) に変更してください。",
+            repo,
+        )
+        return True
+    return False
+
 
 def _github_token() -> str:
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -105,6 +120,7 @@ def _ensure_branch_exists(repo: str, branch: str) -> None:
 def publish(html: str) -> str:
     """HTML を GitHub Pages に公開し、閲覧用 URL を返す。"""
     repo = _github_repo()
+    warn_if_code_repo(repo)
     branch = "gh-pages"
     file_path = "index.html"
 

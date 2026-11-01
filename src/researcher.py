@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Any, List
 
 import pytz
-from anthropic import Anthropic
+from anthropic import Anthropic, APIStatusError
 
 from .config import anthropic_api_key, claude_model, timezone_name
 from .models import GenreConfig, NewsItem, Source
@@ -179,31 +180,79 @@ _RETRY_SUFFIX = (
 )
 
 
+# Claude Sonnet 5.5 では thinking (adaptive) が既定で有効。thinking のトークンも max_tokens に
+# 含まれ出力として課金されるため、effort を明示して使いすぎを抑える。
+# (多段のツール利用では medium から始めるのが公式の推奨。精度が足りなければ high に上げる)
+_EFFORT = "medium"
+
+# 429 (レート制限) / 529 (過負荷) は待ち時間を伸ばしながら再試行する。
+# SDK 既定の短い再試行 (max_retries=2) で足りなかった場合の追加分。
+_RETRY_STATUS_CODES = (429, 529)
+_API_RETRY_WAITS_SEC = (30, 60, 120)
+
+
+def _create_with_retry(client: Anthropic, genre_key: str, kwargs: dict[str, Any]) -> Any:
+    """messages.create を呼ぶ。429/529 のときだけ、待ち時間を伸ばして数回再試行する。"""
+    waits = list(_API_RETRY_WAITS_SEC)
+    attempt = 0
+    while True:
+        try:
+            return client.messages.create(**kwargs)
+        except APIStatusError as e:
+            status = getattr(e, "status_code", None)
+            if status not in _RETRY_STATUS_CODES or attempt >= len(waits):
+                raise
+            wait = waits[attempt]
+            attempt += 1
+            log.warning(
+                "[%s] Anthropic API %s。%d 秒待って再試行します (%d/%d)",
+                genre_key, status, wait, attempt, len(waits),
+            )
+            time.sleep(wait)
+
+
 def _call_claude(
     client: Anthropic,
     genre_key: str,
     prompt: str,
     *,
-    force_tool: bool = False,
+    is_retry: bool = False,
 ) -> Any:
-    """Claude API を呼び出して response を返す。"""
+    """Claude API を呼び出して response を返す。
+
+    Claude Sonnet 5.5 は `tool_choice` の any / tool (ツールの強制使用) を 400 で拒否する。
+    そのためツールは常に auto で、再試行時は _RETRY_SUFFIX で web_search の使用を指示する。
+    temperature / top_p / top_k / thinking の budget も 400 になるので渡さない。
+    """
     kwargs: dict[str, Any] = dict(
         model=claude_model(),
         max_tokens=16000,
         tools=[WEB_SEARCH_TOOL],
+        output_config={"effort": _EFFORT},
         messages=[{"role": "user", "content": prompt}],
     )
-    if force_tool:
-        # tool_choice=any で web_search の使用を強制
-        kwargs["tool_choice"] = {"type": "any"}
 
     log.info(
-        "[%s] Claude API 呼び出し開始 (model=%s, force_tool=%s)",
+        "[%s] Claude API 呼び出し開始 (model=%s, effort=%s, retry=%s)",
         genre_key,
         claude_model(),
-        force_tool,
+        _EFFORT,
+        is_retry,
     )
-    return client.messages.create(**kwargs)
+    return _create_with_retry(client, genre_key, kwargs)
+
+
+def _warn_if_truncated(genre_key: str, response: Any) -> None:
+    """出力が途中で切れた (max_tokens) / 拒否された (refusal) 場合にログへ警告を出す。
+
+    thinking のトークンも max_tokens に含まれるため、JSON が途中で切れて 0 件になることがある。
+    """
+    stop = getattr(response, "stop_reason", None)
+    if stop == "max_tokens":
+        log.warning("[%s] max_tokens に達して出力が途中で切れました (thinking 分も含む)", genre_key)
+    elif stop == "refusal":
+        details = getattr(response, "stop_details", None)
+        log.warning("[%s] リクエストが拒否されました (category=%s)", genre_key, getattr(details, "category", None))
 
 
 def research_genre(genre: GenreConfig) -> List[NewsItem]:
@@ -211,8 +260,8 @@ def research_genre(genre: GenreConfig) -> List[NewsItem]:
     client = Anthropic(api_key=anthropic_api_key())
     prompt = _format_prompt(genre.prompt)
 
-    # 1st attempt（tool_choice は auto = デフォルト）
-    response = _call_claude(client, genre.key, prompt, force_tool=False)
+    # 1st attempt
+    response = _call_claude(client, genre.key, prompt)
     log.info(
         "[%s] Claude API 応答 (stop_reason=%s, content blocks=%d)",
         genre.key,
@@ -220,12 +269,14 @@ def research_genre(genre: GenreConfig) -> List[NewsItem]:
         len(getattr(response, "content", []) or []),
     )
 
+    _warn_if_truncated(genre.key, response)
+
     # web_search が使われなかった場合はリトライ
     if not _web_search_was_used(response):
         import time as _time
         _RETRY_WAIT_SEC = 60
         log.warning(
-            "[%s] web_search が使われませんでした。%d 秒ウェイト後に tool_choice=any でリトライします。",
+            "[%s] web_search が使われませんでした。%d 秒ウェイト後に 強化プロンプトでリトライします。",
             genre.key,
             _RETRY_WAIT_SEC,
         )
@@ -234,8 +285,9 @@ def research_genre(genre: GenreConfig) -> List[NewsItem]:
             client,
             genre.key,
             prompt + _RETRY_SUFFIX,
-            force_tool=True,
+            is_retry=True,
         )
+        _warn_if_truncated(genre.key, response)
         log.info(
             "[%s] リトライ応答 (stop_reason=%s, content blocks=%d)",
             genre.key,
@@ -269,7 +321,7 @@ def research_genre(genre: GenreConfig) -> List[NewsItem]:
         import time as _time
         _RETRY_WAIT_SEC = 60
         log.warning(
-            "[%s] 有効な記事が 0 件でした。%d 秒ウェイト後に tool_choice=any でリトライします。",
+            "[%s] 有効な記事が 0 件でした。%d 秒ウェイト後に 強化プロンプトでリトライします。",
             genre.key,
             _RETRY_WAIT_SEC,
         )
@@ -278,8 +330,9 @@ def research_genre(genre: GenreConfig) -> List[NewsItem]:
             client,
             genre.key,
             prompt + _RETRY_SUFFIX,
-            force_tool=True,
+            is_retry=True,
         )
+        _warn_if_truncated(genre.key, response)
         log.info(
             "[%s] リトライ応答 (stop_reason=%s, content blocks=%d)",
             genre.key,

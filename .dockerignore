@@ -1,0 +1,36 @@
+# 秘密情報・鍵ファイル (イメージに入れない)
+.env
+.env.*
+!.env.example
+.env.save
+credentials.json
+token.json
+token_*.json
+*credentials*.json
+service-account*.json
+service_account*.json
+*-key.json
+*.key
+*.pem
+*.p12
+
+# 開発用
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vscode/
+.idea/
+.DS_Store
+*.log
+out/
+logs/
+
+# 本番に不要
+.git/
+.gitignore
+tests/
+CLAUDE.md
