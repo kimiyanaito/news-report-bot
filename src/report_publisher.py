@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -21,6 +22,24 @@ from .config import timezone_name
 log = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
+
+# 一時的な障害（GitHub 側の 5xx、通信エラー）のときの再試行の待ち時間（秒）。
+# 2027-01-01 に index.html の更新で status=500（本文なし）が1回返り、レポートが公開されなかった。
+RETRY_WAITS_SEC = (10, 30, 60)
+
+
+class GitHubAPIError(RuntimeError):
+    """GitHub API のエラー。status は HTTP ステータス（通信エラーは None）。"""
+
+    def __init__(self, message: str, status: int | None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def retryable(self) -> bool:
+        # 5xx と通信エラーは一時的な障害とみなす。409 は更新の競合（SHA が古い）なので取り直して再試行する。
+        return self.status is None or self.status >= 500 or self.status == 409
+
 
 # コード本体のリポジトリ名。公開先をここにすると、トークンがコードに書き込めてしまうため警告する。
 CODE_REPO_NAME = "news-report-bot"
@@ -71,9 +90,13 @@ def _api_request(method: str, path: str, body: dict | None = None) -> dict:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        error_body = e.read().decode("utf-8")
-        raise RuntimeError(
-            f"GitHub API エラー: status={e.code}, path={path}, body={error_body}"
+        error_body = e.read().decode("utf-8", errors="replace")
+        raise GitHubAPIError(
+            f"GitHub API エラー: status={e.code}, path={path}, body={error_body}", e.code
+        ) from e
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        raise GitHubAPIError(
+            f"GitHub API 通信エラー: path={path}, error={type(e).__name__}", None
         ) from e
 
 
@@ -118,7 +141,28 @@ def _ensure_branch_exists(repo: str, branch: str) -> None:
 
 
 def publish(html: str) -> str:
-    """HTML を GitHub Pages に公開し、閲覧用 URL を返す。"""
+    """HTML を GitHub Pages に公開し、閲覧用 URL を返す。
+
+    GitHub 側の一時的な障害（5xx・通信エラー・SHA の競合）のときは、
+    RETRY_WAITS_SEC の間隔で再試行する。それ以外のエラー（401/403/404/422 など）はすぐに失敗させる。
+    """
+    attempts = len(RETRY_WAITS_SEC) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return _publish_once(html)
+        except GitHubAPIError as e:
+            if not e.retryable or attempt == attempts:
+                raise
+            wait = RETRY_WAITS_SEC[attempt - 1]
+            log.warning(
+                "GitHub への公開に失敗しました (status=%s, %d/%d回目)。%d秒後に再試行します",
+                e.status, attempt, attempts, wait,
+            )
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
+def _publish_once(html: str) -> str:
     repo = _github_repo()
     warn_if_code_repo(repo)
     branch = "gh-pages"
@@ -126,7 +170,7 @@ def publish(html: str) -> str:
 
     _ensure_branch_exists(repo, branch)
 
-    # 既存ファイルの SHA を取得（更新時に必要）
+    # 既存ファイルの SHA を取得（更新時に必要。再試行のたびに取り直す）
     sha = _get_file_sha(repo, file_path, branch)
 
     tz = pytz.timezone(timezone_name())
